@@ -1,0 +1,219 @@
+#!/bin/bash
+# familyfoto: start, stop and check FamilyFoto from Terminal.
+# A thin wrapper around the installation's own installer/macos/manage.py. start and stop run in
+# the background; status answers straight away.
+set -u
+
+HOME_DIR="${FAMILYFOTO_HOME:-$HOME/FamilyFoto}"
+PYTHON="$HOME_DIR/.venv/bin/python3"
+MANAGE="$HOME_DIR/installer/macos/manage.py"
+LOG="$HOME_DIR/logs/familyfoto-cli.log"
+LOCK="$HOME_DIR/logs/familyfoto-cli.lock"   # a folder: only one start or stop at a time
+
+usage() {
+    cat <<'EOF'
+Usage: familyfoto <command>
+  start [--no-browser]   start the web server and database, in the background
+  stop                   stop them and People safely, in the background
+  status                 show what is running
+  log                    follow what start and stop report (Ctrl+C to leave)
+EOF
+}
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+# Prints: web port, database port, People port, photo folder. No passwords are read out.
+read_settings() {
+    "$PYTHON" -B - "$HOME_DIR" <<'EOF'
+import json, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+config = json.loads((home / 'config/local.json').read_text())
+try:
+    people = json.loads((home / 'data/people-preview.json').read_text())['port']
+except (OSError, KeyError, TypeError, ValueError):
+    people = 54341
+print(config['port'])
+print(config['database']['port'])
+print(people)
+print((config.get('destination') or {}).get('root') or '')
+EOF
+}
+
+listening() { /usr/sbin/lsof -nP -iTCP@127.0.0.1:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+
+# The start or stop still working in the background, if any. Clears a lock left by a dead one.
+busy_with() {
+    [[ -d "$LOCK" ]] || return 1
+    local pid action
+    pid="$(cat "$LOCK/pid" 2>/dev/null)"
+    action="$(cat "$LOCK/action" 2>/dev/null)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s' "$action"
+        return 0
+    fi
+    rm -rf -- "$LOCK"
+    return 1
+}
+
+# "pid command" for this installation's People processes: the service, and any face scan worker.
+# The pattern goes through the environment so that awk never matches its own command line.
+people_processes() {
+    ps -axww -o pid=,command= |
+        WANT="-m face_detect.jobs.automatic_people_local --root $HOME_DIR/data/face_detect/profiles/" \
+        awk 'index($0, ENVIRON["WANT"])'
+}
+
+wait_for_people() {
+    local left="${FAMILYFOTO_PEOPLE_WAIT:-40}"
+    while [[ -n "$(people_processes)" && $left -gt 0 ]]; do
+        sleep 1
+        left=$((left - 1))
+    done
+    [[ -z "$(people_processes)" ]]
+}
+
+# FamilyFoto's own stop asks People to exit but does not confirm that it did. This does.
+# Gentle steps only: pause scans, the app's stop file, then SIGTERM to the service. Never SIGKILL.
+ensure_people_stopped() {
+    local pid command root
+    if [[ -z "$(people_processes)" ]]; then
+        printf 'People: not running.\n'
+        return 0
+    fi
+    printf 'People: still running, asking it to stop.\n'
+    (cd "$HOME_DIR" && "$PYTHON" -B -c 'from face_detect.api.service import pause_jobs; pause_jobs()') ||
+        printf 'People: could not ask face scans to pause.\n'
+    while read -r pid command; do
+        [[ "$command" == *" --port "* ]] || continue
+        root="${command#* --root }"
+        root="${root% --port *}"
+        [[ -d "$root" ]] && touch "$root/DESKTOP-PREVIEW-STOP"
+    done <<< "$(people_processes)"
+    if wait_for_people; then
+        printf 'People: stopped.\n'
+        return 0
+    fi
+    # A scan worker is left to finish its current photo; only the service is signalled.
+    while read -r pid command; do
+        [[ -n "$pid" && "$command" == *" --port "* ]] && kill -TERM "$pid" 2>/dev/null
+    done <<< "$(people_processes)"
+    if wait_for_people; then
+        printf 'People: stopped.\n'
+        return 0
+    fi
+    printf 'People: STILL RUNNING, process id(s): %s\n' "$(people_processes | awk '{printf "%s ", $1}')"
+    return 1
+}
+
+notify() {
+    [[ "${FAMILYFOTO_NOTIFY:-1}" == 1 ]] || return 0
+    /usr/bin/osascript -e "display notification \"$1\" with title \"FamilyFoto\"" >/dev/null 2>&1
+}
+
+# Runs detached from the terminal: does the work, logs it, says how it ended.
+worker() {
+    local action="$1" code
+    shift
+    printf '%s' "$$" > "$LOCK/pid"
+    printf '\n=== %s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$action"
+    if [[ $action == stop ]]; then
+        local output
+        output="$("$PYTHON" "$MANAGE" stop 2>&1)"
+        code=$?
+        printf '%s\n' "$output"
+        # A running backup refuses the whole stop, so People is left alone too.
+        if [[ "$output" != *'A backup is running'* ]]; then
+            ensure_people_stopped || code=1
+        fi
+    else
+        "$PYTHON" "$MANAGE" "$action" "$@"
+        code=$?
+    fi
+    if [[ $code -eq 0 ]]; then
+        printf '=== %s finished\n' "$action"
+        if [[ $action == start ]]; then notify 'Started.'; else notify 'Stopped.'; fi
+    else
+        printf '=== %s FAILED (exit %s)\n' "$action" "$code"
+        notify "The $action did not complete. Run: familyfoto status"
+    fi
+    rm -rf -- "$LOCK"
+}
+
+launch() {
+    local action="$1" running
+    shift
+    if running="$(busy_with)"; then
+        fail "A '$running' is still working in the background. Check: familyfoto status"
+    fi
+    mkdir "$LOCK" 2>/dev/null || fail 'Another familyfoto command just started. Check: familyfoto status'
+    printf '%s' "$action" > "$LOCK/action"
+    printf '%s' "$$" > "$LOCK/pid"
+    (umask 077; touch "$LOG")
+    nohup "$0" __worker "$action" "$@" >> "$LOG" 2>&1 < /dev/null &
+    printf '%s' "$!" > "$LOCK/pid"
+    disown
+    printf "FamilyFoto %s is running in the background.\n" "$action"
+    printf '  Progress:  familyfoto status    (details: familyfoto log)\n'
+}
+
+show_status() {
+    local settings web database people media running
+    if running="$(busy_with)"; then
+        printf "In progress:      '%s' is still working in the background\n" "$running"
+    fi
+    settings="$(read_settings)" || fail 'Could not read the FamilyFoto settings.'
+    { read -r web; read -r database; read -r people; read -r media; } <<< "$settings"
+    if listening "$web"; then
+        printf 'Web server:       running   https://127.0.0.1:%s\n' "$web"
+    else
+        printf 'Web server:       stopped\n'
+    fi
+    if listening "$database"; then
+        printf 'Database server:  running   port %s (private)\n' "$database"
+    else
+        printf 'Database server:  stopped\n'
+    fi
+    if listening "$people"; then
+        printf 'People service:   running   port %s\n' "$people"
+    elif [[ -n "$(people_processes)" ]]; then
+        printf 'People service:   a People process is still running (stopping, or a face scan)\n'
+    else
+        printf 'People service:   stopped   (start it from Settings when needed)\n'
+    fi
+    if [[ -n "$media" && -d "$media" ]]; then
+        printf 'Photo folder:     connected\n'
+    else
+        printf 'Photo folder:     NOT FOUND - connect the SSD\n'
+    fi
+    # FamilyFoto's own health check: a port being open does not prove the web server answers.
+    "$PYTHON" "$MANAGE" status 2>&1 | sed -n '1s/^/Overall:          /p'
+}
+
+command_name="${1:-}"
+[[ $# -gt 0 ]] && shift
+
+case "$command_name" in
+    ''|help|-h|--help) usage; exit 0 ;;
+esac
+[[ "$EUID" != 0 ]] || fail 'Run this as your own account, without sudo.'
+[[ -x "$PYTHON" && -f "$MANAGE" ]] || fail "No FamilyFoto installation at $HOME_DIR"
+
+case "$command_name" in
+    start)
+        [[ $# -eq 0 || ( $# -eq 1 && "$1" == --no-browser ) ]] || { usage >&2; exit 2; }
+        settings="$(read_settings)" || fail 'Could not read the FamilyFoto settings.'
+        media="$(printf '%s\n' "$settings" | sed -n 4p)"
+        [[ -z "$media" || -d "$media" ]] || fail 'The photo folder is not there. Connect the SSD, then start again.'
+        launch start "$@"
+        ;;
+    stop)
+        [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+        launch stop
+        printf '  Do not unplug the SSD until status shows both servers and People stopped.\n'
+        ;;
+    status) show_status ;;
+    log) [[ -f "$LOG" ]] || fail 'Nothing logged yet.'; exec tail -n 30 -f "$LOG" ;;
+    __worker) worker "$@" ;;
+    *) usage >&2; exit 2 ;;
+esac
