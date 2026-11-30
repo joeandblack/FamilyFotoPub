@@ -5,11 +5,6 @@
 set -u
 
 HOME_DIR="${FAMILYFOTO_HOME:-$HOME/FamilyFoto}"
-PYTHON="$HOME_DIR/.venv/bin/python3"
-MANAGE="$HOME_DIR/installer/macos/manage.py"
-LOG="$HOME_DIR/logs/familyfoto-cli.log"
-LOCK="$HOME_DIR/logs/familyfoto-cli.lock"   # a folder: only one start or stop at a time
-
 usage() {
     cat <<'EOF'
 Usage: familyfoto <command>
@@ -21,6 +16,25 @@ EOF
 }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+# A folder's real path: no symbolic links, "..", or trailing slash, in the capitals on disk.
+physical() { (CDPATH='' cd -- "$1" 2>/dev/null && /bin/pwd -P); }
+
+# Everything below works from real paths. People processes are found by the path in their
+# command line, which FamilyFoto resolves, the data folder separately from the installation.
+locate() {
+    local given="$HOME_DIR"
+    HOME_DIR="$(physical "$given")" || fail "No FamilyFoto installation at $given"
+    PYTHON="$HOME_DIR/.venv/bin/python3"
+    MANAGE="$HOME_DIR/installer/macos/manage.py"
+    LOG="$HOME_DIR/logs/familyfoto-cli.log"
+    LOCK="$HOME_DIR/logs/familyfoto-cli.lock"   # a folder: only one start or stop at a time
+    [[ -x "$PYTHON" && -f "$MANAGE" ]] || fail "No FamilyFoto installation at $given"
+    # A data folder linked to a disk that is gone can't be entered, but its target still names it.
+    DATA_DIR="$(physical "$HOME_DIR/data")" ||
+        DATA_DIR="$("$PYTHON" -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME_DIR/data")" ||
+        fail 'Could not work out where the FamilyFoto data folder is.'
+}
 
 # Prints: web port, database port, People port, photo folder. No passwords are read out.
 read_settings() {
@@ -52,6 +66,16 @@ busy_with() {
         printf '%s' "$action"
         return 0
     fi
+    # Between making the lock and writing its process id, it belongs to a command that is just
+    # starting. Only an older one was left behind.
+    if [[ -z "$pid" ]]; then
+        local made
+        made="$(/usr/bin/stat -f %m "$LOCK" 2>/dev/null)" || return 1
+        if (( $(date +%s) - made < 10 )); then
+            printf '%s' "${action:-start or stop}"
+            return 0
+        fi
+    fi
     rm -rf -- "$LOCK"
     return 1
 }
@@ -60,7 +84,7 @@ busy_with() {
 # The pattern goes through the environment so that awk never matches its own command line.
 people_processes() {
     ps -axww -o pid=,command= |
-        WANT="-m face_detect.jobs.automatic_people_local --root $HOME_DIR/data/face_detect/profiles/" \
+        WANT="-m face_detect.jobs.automatic_people_local --root $DATA_DIR/face_detect/profiles/" \
         awk 'index($0, ENVIRON["WANT"])'
 }
 
@@ -151,7 +175,8 @@ launch() {
     printf '%s' "$$" > "$LOCK/pid"
     (umask 077; touch "$LOG")
     nohup "$0" __worker "$action" "$@" >> "$LOG" 2>&1 < /dev/null &
-    printf '%s' "$!" > "$LOCK/pid"
+    # The worker records itself too, and a very quick one may already have removed the lock.
+    { printf '%s' "$!" > "$LOCK/pid"; } 2>/dev/null
     disown
     printf "FamilyFoto %s is running in the background.\n" "$action"
     printf '  Progress:  familyfoto status    (details: familyfoto log)\n'
@@ -181,10 +206,12 @@ show_status() {
     else
         printf 'People service:   stopped   (start it from Settings when needed)\n'
     fi
-    if [[ -n "$media" && -d "$media" ]]; then
+    if [[ -z "$media" ]]; then
+        printf 'Photo folder:     not set yet\n'
+    elif [[ -d "$media" ]]; then
         printf 'Photo folder:     connected\n'
     else
-        printf 'Photo folder:     NOT FOUND - connect the SSD\n'
+        printf "Photo folder:     NOT FOUND - connect the library's disk\n"
     fi
     # FamilyFoto's own health check: a port being open does not prove the web server answers.
     "$PYTHON" "$MANAGE" status 2>&1 | sed -n '1s/^/Overall:          /p'
@@ -197,20 +224,20 @@ case "$command_name" in
     ''|help|-h|--help) usage; exit 0 ;;
 esac
 [[ "$EUID" != 0 ]] || fail 'Run this as your own account, without sudo.'
-[[ -x "$PYTHON" && -f "$MANAGE" ]] || fail "No FamilyFoto installation at $HOME_DIR"
+locate
 
 case "$command_name" in
     start)
         [[ $# -eq 0 || ( $# -eq 1 && "$1" == --no-browser ) ]] || { usage >&2; exit 2; }
         settings="$(read_settings)" || fail 'Could not read the FamilyFoto settings.'
         media="$(printf '%s\n' "$settings" | sed -n 4p)"
-        [[ -z "$media" || -d "$media" ]] || fail 'The photo folder is not there. Connect the SSD, then start again.'
+        [[ -z "$media" || -d "$media" ]] || fail "The photo folder is not there. Connect the library's disk, then start again."
         launch start "$@"
         ;;
     stop)
         [[ $# -eq 0 ]] || { usage >&2; exit 2; }
         launch stop
-        printf '  Do not unplug the SSD until status shows both servers and People stopped.\n'
+        printf "  Do not unplug the library's disk until status shows both servers and People stopped.\n"
         ;;
     status) show_status ;;
     log) [[ -f "$LOG" ]] || fail 'Nothing logged yet.'; exec tail -n 30 -f "$LOG" ;;

@@ -117,7 +117,7 @@ It expects the installation in `~/FamilyFoto`; set `FAMILYFOTO_HOME` for another
 
 | Command | What it does |
 | --- | --- |
-| `familyfoto start [--no-browser]` | Starts the web and database servers. Refuses if the photo folder isn't there, for example with its disk unplugged. It checks only that the folder exists; FamilyFoto itself checks which disk it is. It doesn't start People: do that in the app. |
+| `familyfoto start [--no-browser]` | Starts the web and database servers. Refuses if the photo folder isn't there, for example with its disk unplugged. It checks only that the folder exists; FamilyFoto itself checks which disk it is. It doesn't start People itself: FamilyFoto starts it if People is set to start with the app, and otherwise you start it in the app. |
 | `familyfoto stop` | Stops the web and database servers, then confirms that People has exited. |
 | `familyfoto status` | Shows the web server, database server, People, the photo folder and any start or stop still working. |
 | `familyfoto log` | Follows what `start` and `stop` reported. Ctrl+C only leaves the log. |
