@@ -101,6 +101,39 @@ yet a qualified downloadable installer release. Use the current platform guides;
 clean-machine qualification, release assets and distribution materials remain
 release gates. FamilyFoto itself does not require Docker.
 
+## Starting and stopping on a Mac
+
+[`bin/familyfoto`](bin/familyfoto) starts, stops and checks an installed Mac FamilyFoto from
+Terminal. It is a wrapper around the installation's `installer/macos/manage.py`
+([Launch and stop](installer/macos/README.md#launch-and-stop)). It isn't part of release
+packages, so copy it from this repository into a folder on your `PATH`, for example from the
+repository folder:
+
+```sh
+mkdir -p ~/.local/bin && install -m 755 bin/familyfoto ~/.local/bin/familyfoto
+```
+
+It expects the installation in `~/FamilyFoto`; set `FAMILYFOTO_HOME` for another folder.
+
+| Command | What it does |
+| --- | --- |
+| `familyfoto start [--no-browser]` | Starts the web and database servers. Refuses if the photo folder isn't there, for example with its disk unplugged. It checks only that the folder exists; FamilyFoto itself checks which disk it is. It doesn't start People itself: FamilyFoto starts it if People is set to start with the app, and otherwise you start it in the app. |
+| `familyfoto stop` | Stops the web and database servers, then confirms that People has exited. |
+| `familyfoto status` | Shows the web server, database server, People, the photo folder and any start or stop still working. |
+| `familyfoto log` | Follows what `start` and `stop` reported. Ctrl+C only leaves the log. |
+
+- `start` and `stop` run in the background and return at once. Check the result with `status`;
+  the script also asks macOS to show a notification. Their output goes to
+  `logs/familyfoto-cli.log` in the installation folder. A second `start` or `stop` is refused
+  while one is working.
+- After the built-in stop, `stop` looks for this installation's People service and face scan
+  processes. If any remain, it pauses face scans, gives the People service its stop file, waits,
+  and then sends that service SIGTERM. Scan workers aren't signalled. It never force-kills:
+  anything still running is reported with its process ID and the stop is logged as failed.
+  A running backup refuses the whole stop, and People is left alone.
+- Before unplugging the library's disk, wait until `status` shows no `In progress` line and the
+  web server, database server and People stopped.
+
 ## Development
 
 Import filtering combines explicit exclusions with recognized non-media document/
