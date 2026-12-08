@@ -132,6 +132,12 @@ and never involves face recognition. Whole-file SHA-256 import matching is uncha
 - Only verified destination files are read, with disk identity and library marker checks.
   Size or checksum failures stop the worker for review. Decode, format and size problems are
   per-item warnings. Dot-prefixed legacy entries are excluded.
+- Each import's scan record keeps the disk and library marker it ran on. A scan whose disk or
+  marker has changed since stops with `Photo scan destination identity changed` (or `library
+  identity`) and keeps the earlier disk on record, so it stays stopped for review. The exception
+  is a library restored from a backup (`recovery` activated, media checked, and the destination
+  still the restored media folder): a record from before the restore is moved to the new disk
+  and marker, and a scan already stopped over this, with the status file, is cleared to paused.
 - `Move clear duplicates to Trash` is on by default per import and is applied at resume, every
   100 items and at completion. Turning it off stops later groups but doesn't restore earlier
   ones.
