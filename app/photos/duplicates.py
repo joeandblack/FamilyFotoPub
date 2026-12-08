@@ -1,5 +1,6 @@
 """Destination-only photo duplicate scans with optional reversible cleanup."""
 import hashlib
+import json
 import math
 import time
 from psycopg.types.json import Jsonb
@@ -54,9 +55,52 @@ def all_counts(db):
     return result
 
 
+IDENTITY_ERRORS = ('Photo scan destination identity changed', 'Photo scan library identity changed')
+
+
+def restored_here(config):
+    """This catalog was restored from a backup with its media checked, and that media is still
+    where the restore put it. Its scan records may then name the old computer's disk."""
+    recovery = config.get('recovery') or {}
+    return (recovery.get('state') == 'activated' and recovery.get('media_verified') is True
+            and recovery.get('media_root') == (config.get('destination') or {}).get('root'))
+
+
+def adopt_restored(db, job):
+    """Let a restored library scan again on its new disk.
+
+    A scan record keeps the disk and library marker it ran on, and a scan stops when they
+    change. A restore changes both, after checking every file against the catalog, so a
+    record from before it is updated instead. A scan that already stopped over this is
+    cleared too, with the status file, which otherwise holds every operation."""
+    config = load_config()
+    if not restored_here(config):
+        return
+    status = db.execute('SELECT duplicates_status FROM jobs WHERE id=%s', (job,)).fetchone()['duplicates_status']
+    if not status:
+        return
+    changed = dict(status)
+    if changed.get('destination') not in (None, config['destination']):
+        # The next run records this disk and its marker in their place.
+        changed.pop('destination', None)
+        changed.pop('library_id', None)
+    stopped = changed.get('state') == 'paused-error' and changed.get('error') in IDENTITY_ERRORS
+    if stopped:
+        changed.update(state='paused', error=None)
+    if changed == status:
+        return
+    db.execute('UPDATE jobs SET duplicates_status=%s WHERE id=%s', (Jsonb(changed), job))
+    path = DATA / 'photo-duplicate-status.json'
+    if stopped and path.is_file():
+        last = json.loads(path.read_text(encoding='utf-8'))
+        if last.get('job_id') == job and last.get('state') == 'paused-error' and last.get('error') in IDENTITY_ERRORS:
+            write_json(path, {**last, 'state': 'paused', 'error': None})
+
+
 def ready(db, job):
     from ..jobs.job_scope import require_import_complete
     require_import_complete(db, job)
+    adopt_restored(db, job)
     status = db.execute('SELECT duplicates_status FROM jobs WHERE id=%s', (job,)).fetchone()['duplicates_status']
     if status and status.get('state') == 'paused-error':
         raise RuntimeError('Photo scan disk/integrity fault requires review before resuming')
@@ -89,6 +133,7 @@ class Scan:
         self.config = config
         self.monitor = monitor
         self.job_id = job_id
+        self.previous = previous
         self.unexamined = set(previous.get('unexamined_ids',[]))
         self.large_review = set(previous.get('large_review_ids',[]))
         self.base = saved_active_seconds(previous)
@@ -112,11 +157,15 @@ class Scan:
         db, job_id, monitor = self.db, self.job_id, self.monitor
         c = self.progress.copy()
         seconds = time.monotonic()-self.begun
+        identity = {'library_id': getattr(monitor, 'marker_id', None), 'destination': self.config['destination']}
+        if error in IDENTITY_ERRORS:
+            # Keep what the earlier run recorded: writing this disk here would let the next run
+            # through without anyone reviewing the change.
+            identity = {key: self.previous.get(key) for key in identity}
         status = dict(state=state, job_id=job_id, started=self.started, updated=utcnow(), counts=c,
                       active_seconds=self.base+seconds, run_seconds=self.base+seconds,
                       estimate_seconds=seconds, run_processed=self.processed,
-                      current_file=self.current, version=VERSION, error=error,
-                      library_id=getattr(monitor,'marker_id',None),destination=self.config['destination'])
+                      current_file=self.current, version=VERSION, error=error, **identity)
         if self.unexamined:status.update(unexamined_ids=sorted(self.unexamined),review_policy='full-resolution-v1-60mp')
         if self.large_review:status['large_review_ids']=sorted(self.large_review)
         status['trashed_duplicates']=db.execute('SELECT count(*) n FROM photo_duplicate_trash WHERE job_id=%s AND restored_at IS NULL',(job_id,)).fetchone()['n']
